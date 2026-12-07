@@ -51,10 +51,10 @@ const MAX_UNCOMPRESSED: usize = 128 << 20;
 const MAX_COMPRESSED: usize = 32 << 20;
 
 /// Maximum number of pipeline records in a single recording file.
-const MAX_PIPELINES: usize = 2_000_000;
+const MAX_PIPELINES: usize = 500_000;
 
 /// Maximum number of quad-mask keys in a single recording file.
-const MAX_QUADS: usize = 2_000_000;
+const MAX_QUADS: usize = 500_000;
 
 const IO_BUFFER_CAPACITY: usize = 64 * 1024;
 
@@ -310,68 +310,59 @@ impl Recording {
             .filter(|&n| n <= MAX_UNCOMPRESSED)
             .with_context(|| format!("recording payload size {raw_len_u64} exceeds limit"))?;
 
-        let raw = inflate_exact(&bytes[RECORDING_HEADER..], raw_len)?;
-        let actual_hash = blake3::hash(&raw);
-        ensure!(
-            actual_hash.as_bytes() == &expected_hash,
-            "shader recording checksum mismatch (file is corrupted)"
-        );
-
-        let mut at = SliceReader(&raw);
-        let build_len = at.u32().context("truncated recording build label length")? as usize;
-        let build_bytes = at
-            .bytes(build_len)
+        // Stream zlib directly into the parsed Recording + BLAKE3 hasher in 64 KiB
+        // chunks without materializing a contiguous uncompressed copy in memory.
+        let mut dec = StreamDecoder::new(&bytes[RECORDING_HEADER..], raw_len);
+        let build_len = dec
+            .u32()
+            .context("truncated recording build label length")? as usize;
+        let build_bytes = dec
+            .read_vec(build_len)
             .context("truncated recording build label")?;
-        let build = std::str::from_utf8(build_bytes)
-            .context("recording build label is not valid UTF-8")?
-            .to_owned();
+        let build =
+            String::from_utf8(build_bytes).context("recording build label is not valid UTF-8")?;
 
-        let pipe_count = at.u32().context("truncated recording pipeline count")? as usize;
+        let pipe_count = dec.u32().context("truncated recording pipeline count")? as usize;
         ensure!(
             pipe_count <= MAX_PIPELINES,
             "recording pipeline count {pipe_count} exceeds limit"
         );
         let mut pipelines = Vec::with_capacity(pipe_count.min(4096));
         for i in 0..pipe_count {
-            let len = at
+            let len = dec
                 .u32()
                 .with_context(|| format!("truncated pipeline record {i} length"))?
                 as usize;
-            let body = at
-                .bytes(len)
+            let body = dec
+                .read_vec(len)
                 .with_context(|| format!("truncated pipeline record {i} body"))?;
             ensure!(
-                parse_record_shaders(body).is_some(),
+                parse_record_shaders(&body).is_some(),
                 "invalid pipeline record {i} in recording"
             );
-            pipelines.push(body.to_vec());
+            pipelines.push(body);
         }
 
-        let quad_count = at.u32().context("truncated recording quad key count")? as usize;
+        let quad_count = dec.u32().context("truncated recording quad key count")? as usize;
         ensure!(
             quad_count <= MAX_QUADS,
             "recording quad key count {quad_count} exceeds limit"
         );
         let mut quads = Vec::with_capacity(quad_count.min(1024));
         for i in 0..quad_count {
-            let len = at
+            let len = dec
                 .u32()
                 .with_context(|| format!("truncated quad key {i} length"))?
                 as usize;
-            let key_bytes = at
-                .bytes(len)
+            let key_bytes = dec
+                .read_vec(len)
                 .with_context(|| format!("truncated quad key {i}"))?;
-            let key = std::str::from_utf8(key_bytes)
-                .with_context(|| format!("quad key {i} is not valid UTF-8"))?
-                .to_owned();
+            let key = String::from_utf8(key_bytes)
+                .with_context(|| format!("quad key {i} is not valid UTF-8"))?;
             quads.push(key);
         }
 
-        ensure!(
-            at.0.is_empty(),
-            "trailing {} unexpected byte(s) in shader recording payload",
-            at.0.len()
-        );
+        dec.finish(&expected_hash)?;
 
         Ok(Self {
             build,
@@ -796,55 +787,151 @@ impl StreamEncoder {
     }
 }
 
-fn inflate_exact(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut state = zlib_rs::Inflate::new(true, 15);
-    // Grow incrementally from a bounded initial capacity so a forged header
-    // declaring up to MAX_UNCOMPRESSED cannot force a 256 MiB allocation before
-    // zlib rejects the stream.
-    let mut out = Vec::with_capacity(expected_len.min(IO_BUFFER_CAPACITY));
-    let mut chunk = [0u8; IO_BUFFER_CAPACITY];
-    let mut in_pos = 0usize;
-    loop {
-        let prev_in = state.total_in() as usize;
-        let prev_out = state.total_out() as usize;
-        let status = state
-            .decompress(
-                &compressed[in_pos..],
-                &mut chunk,
-                zlib_rs::InflateFlush::NoFlush,
-            )
-            .map_err(|e| anyhow::anyhow!("zlib inflate failed: {e:?}"))?;
-        let next_in = state.total_in() as usize;
-        let next_out = state.total_out() as usize;
-        let produced = next_out.saturating_sub(prev_out);
+struct StreamDecoder<'a> {
+    compressed: &'a [u8],
+    in_pos: usize,
+    inflate: zlib_rs::Inflate,
+    hasher: blake3::Hasher,
+    expected_len: usize,
+    total_out: usize,
+    consumed: usize,
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
+    eof: bool,
+}
+
+impl<'a> StreamDecoder<'a> {
+    fn new(compressed: &'a [u8], expected_len: usize) -> Self {
+        Self {
+            compressed,
+            in_pos: 0,
+            inflate: zlib_rs::Inflate::new(true, 15),
+            hasher: blake3::Hasher::new(),
+            expected_len,
+            total_out: 0,
+            consumed: 0,
+            buf: vec![0u8; IO_BUFFER_CAPACITY],
+            buf_pos: 0,
+            buf_len: 0,
+            eof: false,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.expected_len.saturating_sub(self.consumed)
+    }
+
+    fn refill(&mut self) -> Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        loop {
+            let prev_in = self.inflate.total_in() as usize;
+            let prev_out = self.inflate.total_out() as usize;
+            let status = self
+                .inflate
+                .decompress(
+                    &self.compressed[self.in_pos..],
+                    &mut self.buf,
+                    zlib_rs::InflateFlush::NoFlush,
+                )
+                .map_err(|e| anyhow::anyhow!("zlib inflate failed: {e:?}"))?;
+            let next_in = self.inflate.total_in() as usize;
+            let next_out = self.inflate.total_out() as usize;
+            let produced = next_out.saturating_sub(prev_out);
+            self.in_pos = next_in;
+            self.total_out = self.total_out.saturating_add(produced);
+            ensure!(
+                self.total_out <= self.expected_len,
+                "compressed payload length did not match header"
+            );
+            if produced > 0 {
+                self.hasher.update(&self.buf[..produced]);
+                self.buf_pos = 0;
+                self.buf_len = produced;
+                if status == zlib_rs::Status::StreamEnd {
+                    self.eof = true;
+                }
+                return Ok(true);
+            }
+            match status {
+                zlib_rs::Status::StreamEnd => {
+                    self.eof = true;
+                    return Ok(false);
+                }
+                zlib_rs::Status::Ok if next_in != prev_in => continue,
+                zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
+                    bail!("truncated or corrupt zlib stream in shader recording");
+                }
+            }
+        }
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
         ensure!(
-            out.len().saturating_add(produced) <= expected_len,
-            "compressed payload length did not match header"
+            dst.len() <= self.remaining(),
+            "decompressed payload truncated"
         );
-        if produced > 0 {
-            out.extend_from_slice(&chunk[..produced]);
-        }
-        match status {
-            zlib_rs::Status::StreamEnd => {
-                ensure!(
-                    out.len() == expected_len,
-                    "decompressed payload truncated ({} of {expected_len} bytes)",
-                    out.len()
+        while !dst.is_empty() {
+            if self.buf_pos == self.buf_len && !self.refill()? {
+                bail!(
+                    "decompressed payload truncated ({} of {} bytes)",
+                    self.total_out,
+                    self.expected_len
                 );
-                ensure!(
-                    next_in == compressed.len(),
-                    "trailing bytes after compressed shader recording ({} unconsumed)",
-                    compressed.len().saturating_sub(next_in)
-                );
-                return Ok(out);
             }
-            zlib_rs::Status::Ok if next_in != prev_in || produced > 0 => {
-                in_pos = next_in;
-            }
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
-                bail!("truncated or corrupt zlib stream in shader recording");
-            }
+            let take = dst.len().min(self.buf_len - self.buf_pos);
+            dst[..take].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+            self.buf_pos += take;
+            self.consumed += take;
+            dst = &mut dst[take..];
         }
+        Ok(())
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let mut bytes = [0u8; 4];
+        self.read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_vec(&mut self, len: usize) -> Result<Vec<u8>> {
+        ensure!(len <= self.remaining(), "decompressed payload truncated");
+        let mut out = vec![0u8; len];
+        self.read_exact(&mut out)?;
+        Ok(out)
+    }
+
+    fn finish(mut self, expected_hash: &[u8; 32]) -> Result<()> {
+        ensure!(
+            self.buf_pos == self.buf_len,
+            "trailing {} unexpected byte(s) in shader recording payload",
+            self.buf_len - self.buf_pos
+        );
+        if !self.eof && self.refill()? {
+            bail!(
+                "trailing {} unexpected byte(s) in shader recording payload",
+                self.buf_len - self.buf_pos
+            );
+        }
+        ensure!(
+            self.total_out == self.expected_len,
+            "decompressed payload truncated ({} of {} bytes)",
+            self.total_out,
+            self.expected_len
+        );
+        ensure!(
+            self.in_pos == self.compressed.len(),
+            "trailing bytes after compressed shader recording ({} unconsumed)",
+            self.compressed.len().saturating_sub(self.in_pos)
+        );
+        let actual_hash = self.hasher.finalize();
+        ensure!(
+            actual_hash.as_bytes() == expected_hash,
+            "shader recording checksum mismatch (file is corrupted)"
+        );
+        Ok(())
     }
 }
 
