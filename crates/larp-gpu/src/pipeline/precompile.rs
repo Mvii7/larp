@@ -87,17 +87,18 @@ pub fn precompile(
 
     let (hits_before, misses_before) = crate::shader_cache::counts();
 
-    let list = super::created::list();
     let container_bytes = super::created::container_bytes();
     let mut stored = super::created::ListedShaders::new(&container_bytes);
     let with_quad = super::created::quads();
 
-    let mut seen_keys = HashSet::with_capacity(list.len());
-    let mut items = Vec::with_capacity(list.len());
+    let mut listed = 0usize;
+    let mut seen_keys = HashSet::new();
+    let mut items = Vec::new();
     let mut without_shader = 0usize;
     let mut quad_variants = 0usize;
 
-    for entry in &list {
+    super::created::visit_list(|entry| {
+        listed += 1;
         let shaders: Option<Vec<Arc<Shader>>> = entry
             .shaders
             .iter()
@@ -105,7 +106,7 @@ pub fn precompile(
             .collect();
         let Some(shaders) = shaders else {
             without_shader += 1;
-            continue;
+            return;
         };
         let graphics = entry.graphics();
         let key = super::make::key_of(
@@ -113,7 +114,7 @@ pub fn precompile(
             graphics.as_deref(),
         );
         if !seen_keys.insert(key.clone()) {
-            continue;
+            return;
         }
         let has_quad = graphics.is_some() && with_quad.contains(&key);
         if has_quad {
@@ -130,7 +131,7 @@ pub fn precompile(
             graphics,
             quad: false,
         });
-    }
+    });
     drop(stored);
     drop(container_bytes);
 
@@ -231,7 +232,7 @@ pub fn precompile(
 
     let (hits_after, misses_after) = crate::shader_cache::counts();
     Ok(PrecompileReport {
-        listed: list.len(),
+        listed,
         total_items: items.len(),
         quad_variants,
         without_shader,
