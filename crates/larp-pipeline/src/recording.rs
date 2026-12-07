@@ -47,6 +47,9 @@ const RECORDING_HEADER: usize = 8 + 32 + 8;
 /// Upper bound on uncompressed recording payload size (256 MiB).
 const MAX_UNCOMPRESSED: usize = 256 << 20;
 
+/// Upper bound on compressed `.hints` file size (64 MiB).
+const MAX_COMPRESSED: usize = 64 << 20;
+
 /// Maximum number of pipeline records in a single recording file.
 const MAX_PIPELINES: usize = 2_000_000;
 
@@ -243,63 +246,51 @@ impl Recording {
     }
 
     /// Encodes the recording into the compressed, checksummed `LRPSHD01` binary format.
+    ///
+    /// Streams fields directly through BLAKE3 and zlib into the output buffer
+    /// without materializing a contiguous uncompressed copy or `compress_bound`
+    /// scratch buffer.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut raw = Vec::new();
+        let mut encoder = StreamEncoder::new();
         let build_bytes = self.build.as_bytes();
         let build_len =
             u32::try_from(build_bytes.len()).context("recording build label exceeds u32 length")?;
-        raw.extend_from_slice(&build_len.to_le_bytes());
-        raw.extend_from_slice(build_bytes);
+        encoder.write(&build_len.to_le_bytes())?;
+        encoder.write(build_bytes)?;
 
         let pipe_count =
             u32::try_from(self.pipelines.len()).context("recording pipeline count exceeds u32")?;
-        raw.extend_from_slice(&pipe_count.to_le_bytes());
+        encoder.write(&pipe_count.to_le_bytes())?;
         for body in &self.pipelines {
             ensure!(
                 parse_record_shaders(body).is_some(),
                 "refusing to encode invalid pipeline record body"
             );
             let len = u32::try_from(body.len()).context("pipeline record exceeds u32 length")?;
-            raw.extend_from_slice(&len.to_le_bytes());
-            raw.extend_from_slice(body);
+            encoder.write(&len.to_le_bytes())?;
+            encoder.write(body)?;
         }
 
         let quad_count =
             u32::try_from(self.quads.len()).context("recording quad count exceeds u32")?;
-        raw.extend_from_slice(&quad_count.to_le_bytes());
+        encoder.write(&quad_count.to_le_bytes())?;
         for key in &self.quads {
             let bytes = key.as_bytes();
             let len = u32::try_from(bytes.len()).context("quad key exceeds u32 length")?;
-            raw.extend_from_slice(&len.to_le_bytes());
-            raw.extend_from_slice(bytes);
+            encoder.write(&len.to_le_bytes())?;
+            encoder.write(bytes)?;
         }
 
-        ensure!(
-            raw.len() <= MAX_UNCOMPRESSED,
-            "uncompressed recording ({} bytes) exceeds limit ({MAX_UNCOMPRESSED} bytes)",
-            raw.len()
-        );
-
-        let checksum = blake3::hash(&raw);
-        let mut packed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (compressed, rc) =
-            zlib_rs::compress_slice(&mut packed, &raw, zlib_rs::DeflateConfig::new(6));
-        ensure!(
-            rc == zlib_rs::ReturnCode::Ok,
-            "zlib compression failed ({rc:?})"
-        );
-        let compressed_len = compressed.len();
-
-        let mut out = Vec::with_capacity(RECORDING_HEADER + compressed_len);
-        out.extend_from_slice(RECORDING_MAGIC);
-        out.extend_from_slice(checksum.as_bytes());
-        out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
-        out.extend_from_slice(&packed[..compressed_len]);
-        Ok(out)
+        encoder.finish()
     }
 
     /// Decodes and validates a `LRPSHD01` recording file from bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() <= MAX_COMPRESSED,
+            "compressed recording ({} bytes) exceeds limit ({MAX_COMPRESSED} bytes)",
+            bytes.len()
+        );
         ensure!(
             bytes.len() >= RECORDING_HEADER,
             "file is too short to be a larp shader recording"
@@ -403,7 +394,25 @@ impl Recording {
 
     /// Reads and validates a `LRPSHD01` recording file from `path`.
     pub fn read_from(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let meta_len = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .len();
+        ensure!(
+            meta_len <= MAX_COMPRESSED as u64,
+            "{} ({meta_len} bytes) exceeds maximum compressed recording size ({MAX_COMPRESSED} bytes)",
+            path.display()
+        );
+        let mut bytes = Vec::with_capacity((meta_len as usize).min(IO_BUFFER_CAPACITY));
+        file.take(MAX_COMPRESSED as u64 + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
+        ensure!(
+            bytes.len() <= MAX_COMPRESSED,
+            "{} exceeds maximum compressed recording size ({MAX_COMPRESSED} bytes)",
+            path.display()
+        );
         Self::decode(&bytes).with_context(|| format!("decoding {}", path.display()))
     }
 
@@ -688,6 +697,94 @@ fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+struct StreamEncoder {
+    deflate: zlib_rs::Deflate,
+    hasher: blake3::Hasher,
+    raw_len: usize,
+    out: Vec<u8>,
+    chunk: Vec<u8>,
+}
+
+impl StreamEncoder {
+    fn new() -> Self {
+        let mut out = Vec::with_capacity(IO_BUFFER_CAPACITY);
+        out.resize(RECORDING_HEADER, 0);
+        Self {
+            deflate: zlib_rs::Deflate::new(6, true, 15),
+            hasher: blake3::Hasher::new(),
+            raw_len: 0,
+            out,
+            chunk: vec![0u8; IO_BUFFER_CAPACITY],
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.raw_len = self
+            .raw_len
+            .checked_add(bytes.len())
+            .filter(|&n| n <= MAX_UNCOMPRESSED)
+            .ok_or_else(|| {
+                anyhow::anyhow!("uncompressed recording exceeds limit ({MAX_UNCOMPRESSED} bytes)")
+            })?;
+        self.hasher.update(bytes);
+        self.pump(bytes, zlib_rs::DeflateFlush::NoFlush)
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        self.pump(&[], zlib_rs::DeflateFlush::Finish)?;
+        let checksum = self.hasher.finalize();
+        self.out[..8].copy_from_slice(RECORDING_MAGIC);
+        self.out[8..40].copy_from_slice(checksum.as_bytes());
+        self.out[40..48].copy_from_slice(&(self.raw_len as u64).to_le_bytes());
+        Ok(self.out)
+    }
+
+    fn pump(&mut self, input: &[u8], flush: zlib_rs::DeflateFlush) -> Result<()> {
+        let mut in_pos = 0usize;
+        loop {
+            let prev_in = self.deflate.total_in() as usize;
+            let prev_out = self.deflate.total_out() as usize;
+            let status = self
+                .deflate
+                .compress(&input[in_pos..], &mut self.chunk, flush)
+                .map_err(|e| anyhow::anyhow!("zlib compression failed: {e:?}"))?;
+            let consumed = (self.deflate.total_in() as usize).saturating_sub(prev_in);
+            let produced = (self.deflate.total_out() as usize).saturating_sub(prev_out);
+            in_pos += consumed;
+            if produced > 0 {
+                ensure!(
+                    self.out.len().saturating_add(produced) <= MAX_COMPRESSED,
+                    "compressed recording exceeds limit ({MAX_COMPRESSED} bytes)"
+                );
+                self.out.extend_from_slice(&self.chunk[..produced]);
+            }
+            match flush {
+                zlib_rs::DeflateFlush::Finish => {
+                    if status == zlib_rs::Status::StreamEnd {
+                        return Ok(());
+                    }
+                    ensure!(
+                        consumed > 0 || produced > 0,
+                        "zlib stream did not finish compressing"
+                    );
+                }
+                _ => {
+                    if in_pos >= input.len() && produced < self.chunk.len() {
+                        return Ok(());
+                    }
+                    ensure!(
+                        consumed > 0 || produced > 0,
+                        "zlib compressor made no progress"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1014,6 +1111,18 @@ mod tests {
         forged.extend_from_slice(&(MAX_UNCOMPRESSED as u64).to_le_bytes());
         forged.extend_from_slice(&[0x78, 0x9c, 0xff, 0xff]);
         assert!(Recording::decode(&forged).is_err());
+    }
+
+    #[test]
+    fn read_from_rejects_oversized_file_before_reading() {
+        let dir = temp_dir("oversized-file");
+        let path = dir.join("too-big.hints");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_COMPRESSED as u64 + 1).unwrap();
+        drop(file);
+
+        assert!(Recording::read_from(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
