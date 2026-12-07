@@ -528,8 +528,8 @@ pub fn apply_to_cache_dir(
         }
     }
 
-    // Read and validate existing pipeline catalog up front before writing anything
-    // so a malformed catalog fails closed without modifying `created-shaders.bin`.
+    // Read and validate existing pipeline and quad catalogs up front before writing
+    // anything so a malformed file fails closed without partial writes.
     let pipelines_path = pipelines_dir.join(PIPELINES_FILE);
     let existing_raw = match std::fs::read(&pipelines_path) {
         Ok(bytes) => bytes,
@@ -541,6 +541,17 @@ pub fn apply_to_cache_dir(
     let (existing_records, pipelines_whole) = parse_pipeline_catalog(&existing_raw)
         .with_context(|| format!("parsing {}", pipelines_path.display()))?;
     let mut existing_set: HashSet<Vec<u8>> = existing_records.into_iter().collect();
+
+    let quads_path = pipelines_dir.join(QUADS_FILE);
+    let existing_quads_text = if recording.quads.is_empty() {
+        String::new()
+    } else {
+        match std::fs::read_to_string(&quads_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", quads_path.display())),
+        }
+    };
 
     // 1. Append newly matched shader containers first.
     if !new_containers.is_empty() {
@@ -582,13 +593,7 @@ pub fn apply_to_cache_dir(
 
     // 3. Append any new quad-mask pipeline keys.
     if !recording.quads.is_empty() {
-        let quads_path = pipelines_dir.join(QUADS_FILE);
-        let text = match std::fs::read_to_string(&quads_path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", quads_path.display())),
-        };
-        let existing_quads: HashSet<&str> = text
+        let existing_quads: HashSet<&str> = existing_quads_text
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
@@ -605,7 +610,7 @@ pub fn apply_to_cache_dir(
                 .append(true)
                 .open(&quads_path)
                 .with_context(|| format!("opening {}", quads_path.display()))?;
-            if !text.is_empty() && !text.ends_with('\n') {
+            if !existing_quads_text.is_empty() && !existing_quads_text.ends_with('\n') {
                 writeln!(file)?;
             }
             for key in &new_quads {
@@ -984,12 +989,20 @@ mod tests {
         let dir = temp_dir("quad-invalid");
         let path = dir.join(QUADS_FILE);
         std::fs::write(&path, [0xff]).unwrap();
+        let shader = b"DXBC-quad-invalid-test".to_vec();
+        let hash = short_hash_u64(&shader);
         let rec = Recording {
+            pipelines: vec![synthetic_record(&[(5, hash)], None)],
             quads: vec!["b".repeat(32)],
             ..Default::default()
         };
-        assert!(apply_to_cache_dir(&dir, &rec, &HashMap::new()).is_err());
+        let mut containers = HashMap::new();
+        containers.insert(hash, shader);
+
+        assert!(apply_to_cache_dir(&dir, &rec, &containers).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        assert!(!dir.join(SHADERS_FILE).exists());
+        assert!(!dir.join(PIPELINES_FILE).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
