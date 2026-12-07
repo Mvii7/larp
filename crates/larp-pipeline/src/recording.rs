@@ -44,11 +44,11 @@ pub const RECORDING_MAGIC: &[u8; 8] = b"LRPSHD01";
 /// Header size: 8-byte magic + 32-byte BLAKE3-256 + 8-byte uncompressed length.
 const RECORDING_HEADER: usize = 8 + 32 + 8;
 
-/// Upper bound on uncompressed recording payload size (256 MiB).
-const MAX_UNCOMPRESSED: usize = 256 << 20;
+/// Upper bound on uncompressed recording payload size (128 MiB).
+const MAX_UNCOMPRESSED: usize = 128 << 20;
 
-/// Upper bound on compressed `.hints` file size (64 MiB).
-const MAX_COMPRESSED: usize = 64 << 20;
+/// Upper bound on compressed `.hints` file size (32 MiB).
+const MAX_COMPRESSED: usize = 32 << 20;
 
 /// Maximum number of pipeline records in a single recording file.
 const MAX_PIPELINES: usize = 2_000_000;
@@ -167,10 +167,10 @@ impl Recording {
         let (parsed, _) = parse_pipeline_catalog(&raw_pipelines)
             .with_context(|| format!("parsing {}", pipelines_path.display()))?;
 
-        let mut seen_pipelines = HashSet::with_capacity(parsed.len());
+        let mut seen_pipelines: HashSet<[u8; 32]> = HashSet::with_capacity(parsed.len());
         let mut pipelines = Vec::with_capacity(parsed.len());
         for body in parsed {
-            if seen_pipelines.insert(body.clone()) {
+            if seen_pipelines.insert(*blake3::hash(&body).as_bytes()) {
                 pipelines.push(body);
             }
         }
@@ -203,9 +203,13 @@ impl Recording {
         if self.build.is_empty() && !other.build.is_empty() {
             self.build = other.build;
         }
-        let mut seen_pipelines: HashSet<Vec<u8>> = self.pipelines.iter().cloned().collect();
+        let mut seen_pipelines: HashSet<[u8; 32]> = self
+            .pipelines
+            .iter()
+            .map(|body| *blake3::hash(body).as_bytes())
+            .collect();
         for body in other.pipelines {
-            if seen_pipelines.insert(body.clone()) {
+            if seen_pipelines.insert(*blake3::hash(&body).as_bytes()) {
                 self.pipelines.push(body);
             }
         }
@@ -549,7 +553,11 @@ pub fn apply_to_cache_dir(
     };
     let (existing_records, pipelines_whole) = parse_pipeline_catalog(&existing_raw)
         .with_context(|| format!("parsing {}", pipelines_path.display()))?;
-    let mut existing_set: HashSet<Vec<u8>> = existing_records.into_iter().collect();
+    let mut existing_set: HashSet<[u8; 32]> = existing_records
+        .iter()
+        .map(|body| *blake3::hash(body).as_bytes())
+        .collect();
+    drop(existing_records);
 
     let quads_path = pipelines_dir.join(QUADS_FILE);
     let existing_quads_text = if recording.quads.is_empty() {
@@ -581,7 +589,7 @@ pub fn apply_to_cache_dir(
         };
         if shaders.iter().all(|(_, h)| available.contains(h)) {
             report.pipelines_resolved += 1;
-            if existing_set.insert(body.clone()) {
+            if existing_set.insert(*blake3::hash(body).as_bytes()) {
                 new_pipelines.push(body.as_slice());
             }
         } else {
