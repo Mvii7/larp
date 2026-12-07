@@ -161,7 +161,8 @@ impl Recording {
                 return Err(e).with_context(|| format!("reading {}", pipelines_path.display()));
             }
         };
-        let (parsed, _) = parse_pipeline_catalog(&raw_pipelines);
+        let (parsed, _) = parse_pipeline_catalog(&raw_pipelines)
+            .with_context(|| format!("parsing {}", pipelines_path.display()))?;
 
         let mut seen_pipelines = HashSet::with_capacity(parsed.len());
         let mut pipelines = Vec::with_capacity(parsed.len());
@@ -445,10 +446,20 @@ pub fn existing_shader_hashes(pipelines_dir: &Path) -> Result<(HashSet<u64>, u64
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((hashes, 0)),
         Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
     };
+    let len = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    if len == 0 {
+        return Ok((hashes, 0));
+    }
     let mut reader = BufReader::with_capacity(IO_BUFFER_CAPACITY, file);
     let mut tag = [0u8; SHADERS_TAG.len()];
     if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
-        return Ok((hashes, 0));
+        bail!(
+            "{} has an invalid or unrecognized header (expected VICPSHD1); refusing to overwrite",
+            path.display()
+        );
     }
     let mut whole = SHADERS_TAG.len() as u64;
     let mut length = [0u8; 4];
@@ -517,6 +528,20 @@ pub fn apply_to_cache_dir(
         }
     }
 
+    // Read and validate existing pipeline catalog up front before writing anything
+    // so a malformed catalog fails closed without modifying `created-shaders.bin`.
+    let pipelines_path = pipelines_dir.join(PIPELINES_FILE);
+    let existing_raw = match std::fs::read(&pipelines_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {}", pipelines_path.display()));
+        }
+    };
+    let (existing_records, pipelines_whole) = parse_pipeline_catalog(&existing_raw)
+        .with_context(|| format!("parsing {}", pipelines_path.display()))?;
+    let mut existing_set: HashSet<Vec<u8>> = existing_records.into_iter().collect();
+
     // 1. Append newly matched shader containers first.
     if !new_containers.is_empty() {
         append_records(
@@ -528,18 +553,7 @@ pub fn apply_to_cache_dir(
         .context("appending resolved shaders to created-shaders.bin")?;
     }
 
-    // 2. Read existing pipeline catalog and append resolved records not yet present.
-    let pipelines_path = pipelines_dir.join(PIPELINES_FILE);
-    let existing_raw = match std::fs::read(&pipelines_path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            return Err(e).with_context(|| format!("reading {}", pipelines_path.display()));
-        }
-    };
-    let (existing_records, pipelines_whole) = parse_pipeline_catalog(&existing_raw);
-    let mut existing_set: HashSet<Vec<u8>> = existing_records.into_iter().collect();
-
+    // 2. Append resolved pipeline records not yet present.
     let mut new_pipelines: Vec<&[u8]> = Vec::new();
     for body in &recording.pipelines {
         let Some(shaders) = parse_record_shaders(body) else {
@@ -605,11 +619,15 @@ pub fn apply_to_cache_dir(
     Ok(report)
 }
 
-fn parse_pipeline_catalog(bytes: &[u8]) -> (Vec<Vec<u8>>, u64) {
-    let mut records = Vec::new();
-    if !bytes.starts_with(PIPELINES_TAG) {
-        return (records, 0);
+fn parse_pipeline_catalog(bytes: &[u8]) -> Result<(Vec<Vec<u8>>, u64)> {
+    if bytes.is_empty() {
+        return Ok((Vec::new(), 0));
     }
+    ensure!(
+        bytes.starts_with(PIPELINES_TAG),
+        "invalid or unrecognized pipeline catalog header (expected VICPSOS1)"
+    );
+    let mut records = Vec::new();
     let mut at = SliceReader(&bytes[PIPELINES_TAG.len()..]);
     let mut whole = PIPELINES_TAG.len();
     while let Some(len) = at.u32() {
@@ -622,7 +640,7 @@ fn parse_pipeline_catalog(bytes: &[u8]) -> (Vec<Vec<u8>>, u64) {
         whole += 4 + body.len();
         records.push(body.to_vec());
     }
-    (records, whole as u64)
+    Ok((records, whole as u64))
 }
 
 fn append_records<'a>(
@@ -983,5 +1001,51 @@ mod tests {
         forged.extend_from_slice(&(MAX_UNCOMPRESSED as u64).to_le_bytes());
         forged.extend_from_slice(&[0x78, 0x9c, 0xff, 0xff]);
         assert!(Recording::decode(&forged).is_err());
+    }
+
+    #[test]
+    fn import_preserves_malformed_shader_store() {
+        let shader = b"DXBC-malformed-shader-test".to_vec();
+        let hash = short_hash_u64(&shader);
+        let rec = Recording {
+            pipelines: vec![synthetic_record(&[(5, hash)], None)],
+            ..Default::default()
+        };
+        let mut containers = HashMap::new();
+        containers.insert(hash, shader);
+
+        for bad in [&b"VIC"[..], &b"BADTAG00existing-shader-bytes"[..]] {
+            let dir = temp_dir("malformed-shaders");
+            let shaders_path = dir.join(SHADERS_FILE);
+            std::fs::write(&shaders_path, bad).unwrap();
+
+            assert!(apply_to_cache_dir(&dir, &rec, &containers).is_err());
+            assert_eq!(std::fs::read(&shaders_path).unwrap(), bad);
+            assert!(!dir.join(PIPELINES_FILE).exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn import_preserves_malformed_pipeline_catalog() {
+        let shader = b"DXBC-malformed-pipeline-test".to_vec();
+        let hash = short_hash_u64(&shader);
+        let rec = Recording {
+            pipelines: vec![synthetic_record(&[(5, hash)], None)],
+            ..Default::default()
+        };
+        let mut containers = HashMap::new();
+        containers.insert(hash, shader);
+
+        for bad in [&b"VIC"[..], &b"BADTAG00existing-pipeline-bytes"[..]] {
+            let dir = temp_dir("malformed-pipelines");
+            let pipelines_path = dir.join(PIPELINES_FILE);
+            std::fs::write(&pipelines_path, bad).unwrap();
+
+            assert!(apply_to_cache_dir(&dir, &rec, &containers).is_err());
+            assert_eq!(std::fs::read(&pipelines_path).unwrap(), bad);
+            assert!(!dir.join(SHADERS_FILE).exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
