@@ -823,6 +823,11 @@ fn inflate_exact(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                     "decompressed payload truncated ({} of {expected_len} bytes)",
                     out.len()
                 );
+                ensure!(
+                    next_in == compressed.len(),
+                    "trailing bytes after compressed shader recording ({} unconsumed)",
+                    compressed.len().saturating_sub(next_in)
+                );
                 return Ok(out);
             }
             zlib_rs::Status::Ok if next_in != prev_in || produced > 0 => {
@@ -1123,6 +1128,18 @@ mod tests {
 
         assert!(Recording::read_from(&path).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes_after_zlib_stream() {
+        let rec = Recording {
+            build: "1.0.2.1".to_owned(),
+            pipelines: vec![synthetic_record(&[(5, 0x1234)], None)],
+            quads: Vec::new(),
+        };
+        let mut encoded = rec.encode().unwrap();
+        encoded.extend_from_slice(b"trailing-garbage");
+        assert!(Recording::decode(&encoded).is_err());
     }
 
     #[test]
