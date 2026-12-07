@@ -55,12 +55,14 @@ pub struct PrecompileReport {
 
 struct WorkItem {
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<GraphicsState>>,
+    graphics: Option<Arc<GraphicsState>>,
     quad: bool,
 }
 
-// SAFETY: `GraphicsState` input elements point into its own `names` and are
-// only read after creation; `Arc<Shader>` is `Send + Sync`.
+// SAFETY: `GraphicsState::inputs` points into its own heap-allocated `Vec<CString>`
+// (`names`), which is never mutated after creation; `Arc<Shader>` and
+// `Arc<GraphicsState>` are shared read-only across workers (same invariant as
+// `super::make::Pending`).
 unsafe impl Send for WorkItem {}
 // SAFETY: as above.
 unsafe impl Sync for WorkItem {}
@@ -75,9 +77,9 @@ pub fn precompile(
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PrecompileReport, String> {
     let began = Instant::now();
-    if super::blobs::dir().is_none() {
+    let Some(dir) = super::blobs::dir() else {
         return Err("pipeline cache directory is not configured".to_owned());
-    }
+    };
 
     // Initialize the host D3D12 device up front (probing wave size, descriptor
     // heap limits, and vkd3d-proton host folder before workers start).
@@ -87,8 +89,10 @@ pub fn precompile(
 
     let (hits_before, misses_before) = crate::shader_cache::counts();
 
-    let container_bytes = super::created::container_bytes();
-    let mut stored = super::created::ListedShaders::new(&container_bytes);
+    let container_bytes = std::fs::read(dir.join("created-shaders.bin")).unwrap_or_default();
+    let (mut stored, _) = super::created::ListedShaders::new(&container_bytes);
+    let list_bytes = std::fs::read(dir.join("created-pipelines.bin")).unwrap_or_default();
+    let mut states = super::created::GraphicsStates::default();
     let with_quad = super::created::quads();
 
     let mut listed = 0usize;
@@ -97,18 +101,18 @@ pub fn precompile(
     let mut without_shader = 0usize;
     let mut quad_variants = 0usize;
 
-    super::created::visit_list(|entry| {
+    super::created::visit_listed(&list_bytes, |entry| {
         listed += 1;
         let shaders: Option<Vec<Arc<Shader>>> = entry
-            .shaders
+            .shaders()
             .iter()
-            .map(|(stage, hash)| stored.resolve(stage, hash))
+            .map(|&(stage, hash)| stored.resolve(stage, hash))
             .collect();
         let Some(shaders) = shaders else {
             without_shader += 1;
             return;
         };
-        let graphics = entry.graphics();
+        let (graphics, _) = entry.graphics_cached(&mut states);
         let key = super::make::key_of(
             shaders.iter().map(|s| (s.stage, s.hash.as_str())),
             graphics.as_deref(),
@@ -118,10 +122,9 @@ pub fn precompile(
         }
         let has_quad = graphics.is_some() && with_quad.contains(&key);
         if has_quad {
-            let quad_graphics = entry.graphics();
             items.push(WorkItem {
                 shaders: shaders.clone(),
-                graphics: quad_graphics,
+                graphics: graphics.clone(),
                 quad: true,
             });
             quad_variants += 1;
@@ -132,6 +135,8 @@ pub fn precompile(
             quad: false,
         });
     });
+    drop(states);
+    drop(list_bytes);
     drop(stored);
     drop(container_bytes);
 

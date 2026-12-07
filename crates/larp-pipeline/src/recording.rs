@@ -670,44 +670,43 @@ fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
 
 fn inflate_exact(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let mut state = zlib_rs::Inflate::new(true, 15);
-    let mut out = vec![0u8; expected_len];
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    // Grow incrementally from a bounded initial capacity so a forged header
+    // declaring up to MAX_UNCOMPRESSED cannot force a 256 MiB allocation before
+    // zlib rejects the stream.
+    let mut out = Vec::with_capacity(expected_len.min(IO_BUFFER_CAPACITY));
+    let mut chunk = [0u8; IO_BUFFER_CAPACITY];
+    let mut in_pos = 0usize;
     loop {
-        if out_pos == expected_len {
-            let mut extra = [0u8; 1];
-            let status = state
-                .decompress(
-                    &compressed[in_pos..],
-                    &mut extra,
-                    zlib_rs::InflateFlush::NoFlush,
-                )
-                .map_err(|e| anyhow::anyhow!("zlib inflate failed: {e:?}"))?;
-            ensure!(
-                status == zlib_rs::Status::StreamEnd && state.total_out() as usize == expected_len,
-                "compressed payload length did not match header"
-            );
-            return Ok(out);
-        }
+        let prev_in = state.total_in() as usize;
+        let prev_out = state.total_out() as usize;
         let status = state
             .decompress(
                 &compressed[in_pos..],
-                &mut out[out_pos..],
+                &mut chunk,
                 zlib_rs::InflateFlush::NoFlush,
             )
             .map_err(|e| anyhow::anyhow!("zlib inflate failed: {e:?}"))?;
         let next_in = state.total_in() as usize;
         let next_out = state.total_out() as usize;
+        let produced = next_out.saturating_sub(prev_out);
+        ensure!(
+            out.len().saturating_add(produced) <= expected_len,
+            "compressed payload length did not match header"
+        );
+        if produced > 0 {
+            out.extend_from_slice(&chunk[..produced]);
+        }
         match status {
             zlib_rs::Status::StreamEnd => {
                 ensure!(
-                    next_out == expected_len,
-                    "decompressed payload truncated ({next_out} of {expected_len} bytes)"
+                    out.len() == expected_len,
+                    "decompressed payload truncated ({} of {expected_len} bytes)",
+                    out.len()
                 );
                 return Ok(out);
             }
-            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
+            zlib_rs::Status::Ok if next_in != prev_in || produced > 0 => {
                 in_pos = next_in;
-                out_pos = next_out;
             }
             zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
                 bail!("truncated or corrupt zlib stream in shader recording");
@@ -974,5 +973,15 @@ mod tests {
         assert!(apply_to_cache_dir(&dir, &rec, &HashMap::new()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn decode_rejects_forged_large_length_without_preallocating() {
+        let mut forged = Vec::with_capacity(RECORDING_HEADER + 4);
+        forged.extend_from_slice(RECORDING_MAGIC);
+        forged.extend_from_slice(&[0u8; 32]);
+        forged.extend_from_slice(&(MAX_UNCOMPRESSED as u64).to_le_bytes());
+        forged.extend_from_slice(&[0x78, 0x9c, 0xff, 0xff]);
+        assert!(Recording::decode(&forged).is_err());
     }
 }
